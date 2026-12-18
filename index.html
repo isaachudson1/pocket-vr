@@ -13,6 +13,7 @@
     --text: #f3efe6;
     --muted: #b9b4c9;
     --glow: #ffb36b;
+    --holo: #5fe6ff;
     --line: rgba(255, 255, 255, .16);
     --font: "Avenir Next", "Segoe UI", Roboto, system-ui, sans-serif;
     color-scheme: dark;
@@ -20,24 +21,27 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; background: var(--ink); color: var(--text); font-family: var(--font); overflow: hidden; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   [hidden] { display: none !important; }
 
   #start {
     position: fixed; left: 50%; bottom: max(20px, env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
-    width: min(460px, calc(100% - 32px)); padding: 22px 22px 18px;
+    width: min(460px, calc(100% - 32px)); padding: 20px 22px 18px;
     background: var(--card); border: 1px solid var(--line); border-radius: 18px;
     -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
     display: flex; flex-direction: column; gap: 12px;
   }
   #start h1 { margin: 0; font-size: 1.5rem; letter-spacing: .01em; }
   #start p { margin: 0; color: var(--muted); font-size: .95rem; line-height: 1.45; }
-  #status { font-size: .82rem; }
-  .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+  #status, #cam { font-size: .82rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; }
   button {
     font: inherit; font-weight: 600; color: var(--text); cursor: pointer;
     padding: 13px 18px; border-radius: 12px; border: 1px solid var(--line); background: transparent;
   }
   button:focus-visible { outline: 2px solid var(--glow); outline-offset: 2px; }
+  .pick button { flex: 1 1 130px; padding: 10px 12px; font-size: .92rem; color: var(--muted); }
+  .pick button[aria-pressed="true"] { color: var(--text); border-color: var(--holo); background: rgba(95, 230, 255, .12); }
   #enter { background: var(--glow); color: #2a1503; border-color: transparent; flex: 1 1 150px; font-size: 1.05rem; }
   #sbs { flex: 1 1 150px; }
 
@@ -50,10 +54,16 @@
 </head>
 <body>
 <canvas id="view"></canvas>
+<video id="camfeed" playsinline muted></video>
 
 <div id="start">
   <h1>Pocket VR</h1>
-  <p>Turn your phone sideways, tap Enter VR, then slide it into the headset. Look at a glowing orb for one second to change the sky.</p>
+  <div class="row pick" role="group" aria-label="Where to go">
+    <button id="pickVirtual" type="button" aria-pressed="true">Virtual world</button>
+    <button id="pickReal" type="button" aria-pressed="false">Real world</button>
+  </div>
+  <p id="blurb"></p>
+  <p id="cam" hidden></p>
   <p id="status">Checking what this device can do…</p>
   <div class="row">
     <button id="enter" type="button">Enter VR</button>
@@ -76,6 +86,7 @@
   var canvas = $('view');
   var renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0x000000, 1);
   renderer.xr.enabled = true;
   renderer.xr.setReferenceSpaceType('local');
 
@@ -90,6 +101,14 @@
   var eyeR = new THREE.PerspectiveCamera(85, 1, 0.05, 700);
   eyeL.position.x = -IPD / 2; eyeR.position.x = IPD / 2;
   camera.add(eyeL); camera.add(eyeR);
+
+  var world = new THREE.Group();          // the made-up landscape
+  scene.add(world);
+  var holo = new THREE.Group();           // holograms that float in the real room
+  holo.visible = false;
+  rig.add(holo);
+  var realm = 'virtual';                  // 'virtual' | 'real'
+  var targets = [];                       // things you can select by looking: { obj, realm, deg, select }
 
   // ---------- moods (what the orbs switch between) ----------
   var MOODS = [
@@ -113,7 +132,7 @@
     vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
     fragmentShader: 'uniform vec3 top; uniform vec3 horizon; varying vec3 vDir; void main(){ float h = clamp(normalize(vDir).y, 0.0, 1.0); gl_FragColor = vec4(mix(horizon, top, pow(h, 0.55)), 1.0); }'
   });
-  scene.add(new THREE.Mesh(new THREE.SphereGeometry(600, 32, 16), skyMat));
+  world.add(new THREE.Mesh(new THREE.SphereGeometry(600, 32, 16), skyMat));
   scene.fog = new THREE.Fog(now.horizon.getHex(), 25, 260);
 
   var rand = (function (seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; var t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; })(7);
@@ -126,11 +145,11 @@
   var starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
   var starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false, transparent: true, opacity: now.stars, fog: false, depthWrite: false });
-  scene.add(new THREE.Points(starGeo, starMat));
+  world.add(new THREE.Points(starGeo, starMat));
 
   var sunMat = new THREE.MeshBasicMaterial({ color: now.sun, fog: false });
   var sun = new THREE.Mesh(new THREE.SphereGeometry(16, 24, 16), sunMat);
-  scene.add(sun);
+  world.add(sun);
 
   // ---------- light ----------
   var hemi = new THREE.HemisphereLight(0xffffff, 0x333344, 0.7);
@@ -141,12 +160,12 @@
   var groundMat = new THREE.MeshLambertMaterial({ color: now.ground });
   var ground = new THREE.Mesh(new THREE.CircleGeometry(400, 64), groundMat);
   ground.rotation.x = -Math.PI / 2;
-  scene.add(ground);
+  world.add(ground);
   var ringMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.22 });
   [2, 4, 8, 16, 32, 64].forEach(function (r) {       // distance rings: each one twice as far as the last
     var pts = [];
     for (var a = 0; a < 96; a++) pts.push(new THREE.Vector3(Math.cos(a / 96 * Math.PI * 2) * r, 0.02, Math.sin(a / 96 * Math.PI * 2) * r));
-    scene.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), ringMat));
+    world.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), ringMat));
   });
 
   // ---------- things at different distances ----------
@@ -156,7 +175,7 @@
     var stone = new THREE.Mesh(new THREE.BoxGeometry(0.5, sh, 0.35), stoneMat);
     stone.position.set(Math.sin(sa) * 4, sh / 2, -Math.cos(sa) * 4);
     stone.rotation.y = -sa + (rand() - 0.5) * 0.4;
-    scene.add(stone);
+    world.add(stone);
   }
   var pillarMat = new THREE.MeshLambertMaterial({ color: 0x6f6a80 });
   for (i = 0; i < 22; i++) {                           // pillars, 10 to 60 m away
@@ -164,7 +183,7 @@
     var pillar = new THREE.Mesh(new THREE.BoxGeometry(pw, ph, pw), pillarMat);
     pillar.position.set(Math.sin(pa) * pd, ph / 2, -Math.cos(pa) * pd);
     pillar.rotation.y = rand() * Math.PI;
-    scene.add(pillar);
+    world.add(pillar);
   }
   var hillMat = new THREE.MeshLambertMaterial({ color: 0x4a4660, flatShading: true });
   for (i = 0; i < 20; i++) {                           // hills on the horizon
@@ -172,7 +191,7 @@
     var hill = new THREE.Mesh(new THREE.ConeGeometry(hh * (0.9 + rand() * 0.6), hh, 7), hillMat);
     hill.position.set(Math.sin(ha) * hd, hh / 2 - 1, -Math.cos(ha) * hd);
     hill.rotation.y = rand() * 3;
-    scene.add(hill);
+    world.add(hill);
   }
   var crystals = [];
   var crystalColors = [0x7de3d0, 0xff8fb1, 0xb9a2ff, 0xffd27a];
@@ -183,14 +202,15 @@
     crystal.position.set(Math.sin(ca) * cd, 1 + rand() * 3.2, -Math.cos(ca) * cd);
     crystal.userData = { y: crystal.position.y, phase: rand() * 6.28, speed: 0.4 + rand() * 0.8 };
     crystal.scale.y = 1.7;
-    scene.add(crystal); crystals.push(crystal);
+    world.add(crystal); crystals.push(crystal);
   }
 
-  // ---------- gaze orbs ----------
+  // ---------- gaze orbs (virtual world) ----------
+  var FONT = '"Avenir Next", "Segoe UI", Roboto, sans-serif';
   function label(text) {
     var c = document.createElement('canvas'); c.width = 256; c.height = 96;
     var g = c.getContext('2d');
-    g.font = '600 54px "Avenir Next", "Segoe UI", Roboto, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '600 54px ' + FONT; g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillStyle = 'rgba(0,0,0,.45)'; g.fillText(text, 130, 51);
     g.fillStyle = '#ffffff'; g.fillText(text, 128, 48);
     var s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, fog: false, depthWrite: false }));
@@ -198,7 +218,8 @@
     return s;
   }
   var orbs = [];
-  var ORB_DIST = 6, GAZE_DEG = 6.5, GAZE_SECONDS = 1;
+  var ORB_DIST = 6, GAZE_SECONDS = 1;
+  var boost = 0;
   MOODS.forEach(function (m, idx) {
     var a = (idx - 1) * 0.62;                           // left, centre, right
     var orb = new THREE.Mesh(new THREE.SphereGeometry(0.42, 32, 20), new THREE.MeshBasicMaterial({ color: m.orb, fog: false }));
@@ -206,9 +227,156 @@
     var halo = new THREE.Mesh(new THREE.RingGeometry(0.56, 0.6, 48), new THREE.MeshBasicMaterial({ color: m.orb, transparent: true, opacity: 0.6, side: THREE.DoubleSide, fog: false }));
     orb.add(halo);
     var text = label(m.name); text.position.y = 0.95; orb.add(text);
-    orb.userData = { mood: idx, pulse: 0, halo: halo, baseY: orb.position.y };
-    scene.add(orb); orbs.push(orb);
+    orb.userData = { pulse: 0, halo: halo, baseY: orb.position.y };
+    world.add(orb); orbs.push(orb);
+    targets.push({ obj: orb, realm: 'virtual', deg: 6.5, name: m.name, select: function () { goal = moodState(m); orb.userData.pulse = 1; boost = 1; } });
   });
+
+  // ---------- holograms (real world) ----------
+  var CY = '#5fe6ff', CY_DIM = 'rgba(95,230,255,.55)';
+  function makePanel(wM, hM) {
+    var c = document.createElement('canvas'); c.width = Math.round(wM * 512); c.height = Math.round(hM * 512);
+    var tex = new THREE.CanvasTexture(c);
+    var mesh = new THREE.Mesh(new THREE.PlaneGeometry(wM, hM),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, fog: false, depthWrite: false, side: THREE.DoubleSide }));
+    return { c: c, g: c.getContext('2d'), tex: tex, mesh: mesh };
+  }
+  function frame(p, hot) {                              // the glassy cyan plate every hologram sits on
+    var g = p.g, w = p.c.width, h = p.c.height, k = 22;
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = hot ? 'rgba(20,90,110,.78)' : 'rgba(2,22,34,.62)'; g.fillRect(4, 4, w - 8, h - 8);
+    g.strokeStyle = CY_DIM; g.lineWidth = 2; g.strokeRect(4, 4, w - 8, h - 8);
+    g.strokeStyle = CY; g.lineWidth = 5; g.beginPath();
+    g.moveTo(4, 4 + k); g.lineTo(4, 4); g.lineTo(4 + k, 4);
+    g.moveTo(w - 4 - k, 4); g.lineTo(w - 4, 4); g.lineTo(w - 4, 4 + k);
+    g.moveTo(w - 4, h - 4 - k); g.lineTo(w - 4, h - 4); g.lineTo(w - 4 - k, h - 4);
+    g.moveTo(4 + k, h - 4); g.lineTo(4, h - 4); g.lineTo(4, h - 4 - k);
+    g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+  }
+  function station(angle, dist, y) {                    // a spot in the room, turned to face you
+    var s = new THREE.Group();
+    s.position.set(Math.sin(angle) * dist, y, -Math.cos(angle) * dist);
+    s.rotation.y = -angle;
+    holo.add(s);
+    return s;
+  }
+  var HOLO_DIST = 1.8;
+
+  // clock, straight ahead
+  var clockP = makePanel(1.0, 0.46), clockShown = '';
+  station(0, HOLO_DIST, 0.42).add(clockP.mesh);
+  function drawClock() {
+    var d = new Date();
+    var t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (t === clockShown) return;
+    clockShown = t;
+    var g = clockP.g, w = clockP.c.width;
+    frame(clockP);
+    g.fillStyle = CY_DIM; g.font = '600 22px ' + FONT; g.fillText('LOCAL TIME', w / 2, 38);
+    g.fillStyle = '#ffffff'; g.font = '600 112px ' + FONT; g.fillText(t, w / 2, 122);
+    g.fillStyle = CY; g.font = '500 30px ' + FONT; g.fillText(d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' }), w / 2, 200);
+    clockP.tex.needsUpdate = true;
+  }
+
+  // focus timer, to the right, with two look-to-press buttons
+  var FOCUS_SECONDS = 25 * 60;
+  var timer = { left: FOCUS_SECONDS, running: false, done: false, shown: '' };
+  var timerSt = station(0.66, HOLO_DIST, 0.08);
+  var timerP = makePanel(0.8, 0.44);
+  timerSt.add(timerP.mesh);
+  function drawTimer() {
+    var s = Math.ceil(timer.left), mm = Math.floor(s / 60), ss = s % 60;
+    var t = (mm < 10 ? '0' : '') + mm + ':' + (ss < 10 ? '0' : '') + ss;
+    var state = timer.done ? 'Done. Take a break.' : timer.running ? 'Running' : timer.left < FOCUS_SECONDS ? 'Paused' : 'Look at Start';
+    if (t + state === timer.shown) return;
+    timer.shown = t + state;
+    var g = timerP.g, w = timerP.c.width;
+    frame(timerP, timer.done);
+    g.fillStyle = CY_DIM; g.font = '600 22px ' + FONT; g.fillText('FOCUS TIMER', w / 2, 38);
+    g.fillStyle = '#ffffff'; g.font = '600 104px ' + FONT; g.fillText(t, w / 2, 118);
+    g.fillStyle = CY; g.font = '500 28px ' + FONT; g.fillText(state, w / 2, 192);
+    timerP.tex.needsUpdate = true;
+  }
+  var holoButtons = [];
+  function holoButton(parent, x, y, text, onSelect) {
+    var p = makePanel(0.34, 0.14), b = { p: p, text: text, hot: null };
+    p.mesh.position.set(x, y, 0.02);
+    parent.add(p.mesh);
+    b.draw = function (hot) {
+      if (b.hot === hot + b.text) return;
+      b.hot = hot + b.text;
+      frame(p, hot);
+      p.g.fillStyle = '#ffffff'; p.g.font = '600 34px ' + FONT; p.g.fillText(b.text, p.c.width / 2, p.c.height / 2 + 2);
+      p.tex.needsUpdate = true;
+    };
+    b.draw(false);
+    holoButtons.push(b);
+    targets.push({ obj: p.mesh, realm: 'real', deg: 4.6, name: text, button: b, select: function () { onSelect(b); } });
+    return b;
+  }
+  var audio = null;
+  function beep() {
+    try {
+      if (!audio) return;
+      [0, 0.25, 0.5].forEach(function (at) {
+        var o = audio.createOscillator(), g = audio.createGain();
+        o.frequency.value = 880; g.gain.value = 0.15;
+        o.connect(g); g.connect(audio.destination);
+        o.start(audio.currentTime + at); o.stop(audio.currentTime + at + 0.15);
+      });
+    } catch (e) {}
+  }
+  var startBtn = holoButton(timerSt, -0.2, -0.33, 'Start', function (b) {
+    if (timer.done) { timer.left = FOCUS_SECONDS; timer.done = false; }
+    timer.running = !timer.running;
+    b.text = timer.running ? 'Pause' : 'Start';
+  });
+  holoButton(timerSt, 0.2, -0.33, 'Reset', function () {
+    timer.left = FOCUS_SECONDS; timer.running = false; timer.done = false; startBtn.text = 'Start';
+  });
+
+  // spinning wire globe, to the left
+  var globeSt = station(-0.66, HOLO_DIST, 0.1);
+  var wire = new THREE.MeshBasicMaterial({ color: 0x5fe6ff, wireframe: true, transparent: true, opacity: 0.75, fog: false, depthWrite: false });
+  var globe = new THREE.Mesh(new THREE.IcosahedronGeometry(0.24, 2), wire);
+  var ringLine = new THREE.MeshBasicMaterial({ color: 0x5fe6ff, transparent: true, opacity: 0.85, fog: false, depthWrite: false, side: THREE.DoubleSide });
+  var orbitA = new THREE.Mesh(new THREE.RingGeometry(0.33, 0.338, 64), ringLine);
+  var orbitB = new THREE.Mesh(new THREE.RingGeometry(0.39, 0.396, 64, 1, 0, Math.PI * 1.4), ringLine);
+  orbitA.rotation.x = 1.2; orbitB.rotation.x = 1.9;
+  globeSt.add(globe); globeSt.add(orbitA); globeSt.add(orbitB);
+
+  // ---------- camera feed behind the holograms ----------
+  var video = $('camfeed'), camEl = $('cam'), camStream = null, feedSize = '';
+  var FEED_DIST = 100, FEED_FOV = 68;                   // phone main camera sees roughly 68 degrees across
+  var feed = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: new THREE.VideoTexture(video), fog: false, depthTest: false, depthWrite: false }));
+  feed.position.z = -FEED_DIST; feed.renderOrder = -10; feed.visible = false;
+  camera.add(feed);
+  function fitFeed() {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || feedSize === vw + 'x' + vh) return;
+    feedSize = vw + 'x' + vh;
+    var long = 2 * FEED_DIST * Math.tan(FEED_FOV * Math.PI / 360), asp = vw / vh;
+    feed.scale.set(asp >= 1 ? long : long * asp, asp >= 1 ? long / asp : long, 1);
+  }
+  function stopCamera() {
+    if (camStream) camStream.getTracks().forEach(function (t) { t.stop(); });
+    camStream = null; video.srcObject = null; feed.visible = false; feedSize = '';
+  }
+  function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camEl.textContent = 'This browser cannot open the camera, so holograms show on black.'; return; }
+    camEl.textContent = 'Asking for the camera…';
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } })
+      .then(function (stream) {
+        if (realm !== 'real') { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+        camStream = stream; video.srcObject = stream;
+        return video.play().then(function () { feed.visible = true; camEl.textContent = 'Camera is on.'; });
+      })
+      .catch(function (err) {
+        camEl.textContent = 'Camera is blocked (' + (err && err.name ? err.name : 'error') + '). Allow the camera for this site, then tap Real world again.';
+      });
+  }
 
   // ---------- reticle (the dot you aim with) ----------
   var reticle = new THREE.Group();
@@ -229,6 +397,7 @@
   var mode = 'mono';                                    // 'mono' | 'stereo' | 'xr'
   var drag = { yaw: 0, pitch: 0, on: false, x: 0, y: 0, moved: 0 };
   var sensor = null;                                    // latest phone orientation, radians
+  var needsRecenter = true;                             // face the front the first time the phone reports its angle
   var zee = new THREE.Vector3(0, 0, 1), eul = new THREE.Euler(), q0 = new THREE.Quaternion(), q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
   function onOrient(e) {
     if (e.alpha === null || e.beta === null || e.gamma === null) return;
@@ -240,19 +409,22 @@
     var a = (screen.orientation && typeof screen.orientation.angle === 'number') ? screen.orientation.angle : (window.orientation || 0);
     return a * Math.PI / 180;
   }
+  var fwd = new THREE.Vector3(), headPos = new THREE.Vector3(), toObj = new THREE.Vector3();
+  function recenter() {                                 // make "where I'm looking now" the front
+    rig.updateMatrixWorld(true);
+    camera.getWorldDirection(fwd);
+    rig.rotation.y += Math.atan2(fwd.x, -fwd.z);
+    rig.updateMatrixWorld(true);
+  }
   function applyHead() {
     if (mode === 'xr') return;                          // the headset session moves the head itself
     if (sensor) {
       eul.set(sensor.beta, sensor.alpha, -sensor.gamma, 'YXZ');
       camera.quaternion.setFromEuler(eul).multiply(q1).multiply(q0.setFromAxisAngle(zee, -screenAngle()));
+      if (needsRecenter) { needsRecenter = false; recenter(); }
     } else {
       camera.rotation.set(drag.pitch, drag.yaw, 0, 'YXZ');
     }
-  }
-  var fwd = new THREE.Vector3(), headPos = new THREE.Vector3(), toOrb = new THREE.Vector3();
-  function recenter() {                                 // make "where I'm looking now" the front
-    camera.getWorldDirection(fwd);
-    rig.rotation.y += Math.atan2(fwd.x, -fwd.z);
   }
   canvas.addEventListener('pointerdown', function (e) { drag.on = true; drag.x = e.clientX; drag.y = e.clientY; drag.moved = 0; });
   window.addEventListener('pointermove', function (e) {
@@ -268,24 +440,20 @@
 
   // ---------- gaze select ----------
   var gaze = { target: null, t: 0, fired: false };
-  var boost = 0;
   function updateGaze(dt) {
     camera.getWorldPosition(headPos); camera.getWorldDirection(fwd);
-    var best = null, bestAng = GAZE_DEG * Math.PI / 180;
-    for (var k = 0; k < orbs.length; k++) {
-      toOrb.copy(orbs[k].position).sub(headPos).normalize();
-      var ang = Math.acos(Math.min(1, toOrb.dot(fwd)));
-      if (ang < bestAng) { bestAng = ang; best = orbs[k]; }
+    var best = null, bestScore = 1;
+    for (var k = 0; k < targets.length; k++) {
+      var tg = targets[k];
+      if (tg.realm !== realm) continue;
+      tg.obj.getWorldPosition(toObj).sub(headPos).normalize();
+      var score = Math.acos(Math.min(1, toObj.dot(fwd))) / (tg.deg * Math.PI / 180);
+      if (score < bestScore) { bestScore = score; best = tg; }
     }
     if (best !== gaze.target) { gaze.target = best; gaze.t = 0; gaze.fired = false; }
     if (best && !gaze.fired) {
       gaze.t += dt;
-      if (gaze.t >= GAZE_SECONDS) {
-        gaze.fired = true;
-        goal = moodState(MOODS[best.userData.mood]);
-        best.userData.pulse = 1; boost = 1;
-        window.__pocketVR.lastSelected = MOODS[best.userData.mood].name;
-      }
+      if (gaze.t >= GAZE_SECONDS) { gaze.fired = true; best.select(); window.__pocketVR.lastSelected = best.name; }
     }
     setArc(best && !gaze.fired ? gaze.t / GAZE_SECONDS : 0);
     dot.scale.setScalar(best ? 1.8 : 1);
@@ -302,10 +470,7 @@
   window.addEventListener('resize', size);
   size();
 
-  function tick() {
-    var dt = Math.min(clock.getDelta(), 0.1); time += dt;
-    applyHead();
-
+  function tickVirtual(dt) {
     var k = 1 - Math.exp(-dt * 1.6);                    // ease the sky toward the chosen mood
     now.top.lerp(goal.top, k); now.horizon.lerp(goal.horizon, k); now.ground.lerp(goal.ground, k); now.sun.lerp(goal.sun, k);
     now.stars += (goal.stars - now.stars) * k; now.light += (goal.light - now.light) * k;
@@ -322,14 +487,38 @@
       cr.position.y = ud.y + Math.sin(time * ud.speed + ud.phase) * 0.18 + boost * Math.sin(ud.phase) * 0.3;
     }
     for (var o = 0; o < orbs.length; o++) {
-      var ob = orbs[o], od = ob.userData, looked = gaze.target === ob;
+      var ob = orbs[o], od = ob.userData, looked = !!gaze.target && gaze.target.obj === ob;
       od.pulse = Math.max(0, od.pulse - dt * 1.2);
       var s = 1 + (looked ? 0.12 : 0) + Math.sin(od.pulse * Math.PI) * 0.7;
       ob.scale.setScalar(ob.scale.x + (s - ob.scale.x) * Math.min(1, dt * 10));
       ob.position.y = od.baseY + Math.sin(time * 0.9 + o * 2) * 0.08;
-      od.halo.lookAt(headPos); od.halo.rotation.z += 0;
+      od.halo.lookAt(headPos);
       od.halo.material.opacity = looked ? 1 : 0.5;
     }
+  }
+  function tickReal(dt) {
+    fitFeed();
+    drawClock();
+    if (timer.running) {
+      timer.left -= dt;
+      if (timer.left <= 0) { timer.left = 0; timer.running = false; timer.done = true; startBtn.text = 'Start'; beep(); }
+    }
+    drawTimer();
+    for (var b = 0; b < holoButtons.length; b++) {
+      var hb = holoButtons[b], hot = !!gaze.target && gaze.target.button === hb;
+      hb.draw(hot);
+      var s = hot ? 1.1 : 1;
+      hb.p.mesh.scale.setScalar(hb.p.mesh.scale.x + (s - hb.p.mesh.scale.x) * Math.min(1, dt * 12));
+    }
+    globe.rotation.y += dt * 0.5; globe.rotation.x += dt * 0.13;
+    orbitA.rotation.z += dt * 0.7; orbitB.rotation.z -= dt * 0.45;
+    globeSt.position.y = 0.1 + Math.sin(time * 0.8) * 0.03;
+  }
+
+  function tick() {
+    var dt = Math.min(clock.getDelta(), 0.1); time += dt;
+    applyHead();
+    if (realm === 'real') tickReal(dt); else tickVirtual(dt);
 
     if (mode === 'stereo') {
       var w = window.innerWidth, h = window.innerHeight;
@@ -347,11 +536,31 @@
     window.__pocketVR.frames++;
   }
 
+  // ---------- virtual world or real world ----------
+  var blurbEl = $('blurb'), pickVirtual = $('pickVirtual'), pickReal = $('pickReal');
+  var BLURB = {
+    virtual: 'Turn your phone sideways, tap Enter VR, then slide it into the headset. Look at a glowing orb for one second to change the sky.',
+    real: 'Your camera shows the room and holograms float in it: a clock, a spinning globe and a 25-minute focus timer. Look at Start for one second to run it.'
+  };
+  function setRealm(r) {
+    realm = r;
+    world.visible = r === 'virtual'; holo.visible = r === 'real';
+    pickVirtual.setAttribute('aria-pressed', String(r === 'virtual')); pickReal.setAttribute('aria-pressed', String(r === 'real'));
+    blurbEl.textContent = BLURB[r];
+    camEl.hidden = r !== 'real';
+    gaze.target = null; gaze.t = 0;
+    if (r === 'real') { if (!camStream) startCamera(); } else stopCamera();
+  }
+  pickVirtual.addEventListener('click', function () { setRealm('virtual'); });
+  pickReal.addEventListener('click', function () { setRealm('real'); });
+  setRealm('virtual');
+
   // ---------- modes ----------
   var startEl = $('start'), enterBtn = $('enter'), sbsBtn = $('sbs'), exitBtn = $('exit'), divider = $('divider');
   var xrOK = false, wake = null;
   function keepAwake() { if (navigator.wakeLock) navigator.wakeLock.request('screen').then(function (l) { wake = l; }).catch(function () {}); }
   function letSleep() { if (wake) { wake.release().catch(function () {}); wake = null; } }
+  function wakeAudio() { try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {} }
   function showStart(msg) {
     mode = 'mono'; startEl.hidden = false; exitBtn.hidden = true; divider.hidden = true; letSleep(); size();
     if (msg) statusEl.textContent = msg;
@@ -362,7 +571,7 @@
     if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function') {
       DeviceOrientationEvent.requestPermission().then(function (r) { if (r === 'granted') listenToSensor(); }).catch(function () {});
     }
-    mode = 'stereo'; startEl.hidden = true; exitBtn.hidden = false; divider.hidden = false;
+    mode = 'stereo'; startEl.hidden = true; exitBtn.hidden = false; divider.hidden = false; needsRecenter = true;
     var el = document.documentElement;
     if (el.requestFullscreen) {
       el.requestFullscreen({ navigationUI: 'hide' }).then(function () {
@@ -380,9 +589,10 @@
   function enterXR() {
     navigator.xr.requestSession('immersive-vr').then(function (session) {
       session.addEventListener('end', function () {
-        camera.position.set(0, 0, 0); camera.quaternion.identity();
+        camera.position.set(0, 0, 0); camera.quaternion.identity(); needsRecenter = true;
         showStart();
       });
+      rig.rotation.y = 0;
       return renderer.xr.setSession(session).then(function () { mode = 'xr'; startEl.hidden = true; keepAwake(); });
     }).catch(function (err) {
       statusEl.textContent = 'Full VR did not start (' + (err && err.name ? err.name : 'error') + '). Use side-by-side mode instead.';
@@ -390,8 +600,8 @@
     });
   }
 
-  enterBtn.addEventListener('click', function () { if (xrOK) enterXR(); else enterStereo(); });
-  sbsBtn.addEventListener('click', enterStereo);
+  enterBtn.addEventListener('click', function () { wakeAudio(); if (xrOK) enterXR(); else enterStereo(); });
+  sbsBtn.addEventListener('click', function () { wakeAudio(); enterStereo(); });
   exitBtn.addEventListener('click', exitStereo);
 
   var noXR = 'Full VR is not available in this browser, so Enter VR uses side-by-side mode.';
@@ -408,7 +618,12 @@
   }
 
   listenToSensor();
-  window.__pocketVR = { frames: 0, lastSelected: null, mode: function () { return mode; }, look: function (yaw, pitch) { drag.yaw = yaw; drag.pitch = pitch || 0; } };
+  window.__pocketVR = {
+    frames: 0, lastSelected: null,
+    mode: function () { return mode; }, realm: function () { return realm; },
+    look: function (yaw, pitch) { drag.yaw = yaw; drag.pitch = pitch || 0; },
+    timer: function () { return { left: timer.left, running: timer.running }; }
+  };
   renderer.setAnimationLoop(tick);
 })();
 </script>
